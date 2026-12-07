@@ -1,0 +1,13 @@
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+Payload/
+*.ipa
+.DS_Store
+Thumbs.db
+*.p12
+*.pfx
+*.mobileprovision
+*.cer
+*.key

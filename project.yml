@@ -1,0 +1,56 @@
+name: BikeTaillightWatch
+options:
+  bundleIdPrefix: com.biketaillight
+  deploymentTarget:
+    iOS: "17.0"
+    watchOS: "10.0"
+
+targets:
+  iOSApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: iOSApp
+    settings:
+      base:
+        PRODUCT_NAME: iOSApp
+        PRODUCT_BUNDLE_IDENTIFIER: com.biketaillight.companion
+        INFOPLIST_FILE: iOSApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SDKROOT: iphoneos
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - target: WatchApp
+        embed: true
+        codeSign: false
+
+  WatchApp:
+    type: application
+    platform: watchOS
+    sources:
+      - path: WatchApp
+    settings:
+      base:
+        PRODUCT_NAME: WatchApp
+        PRODUCT_BUNDLE_IDENTIFIER: com.biketaillight.companion.watchkitapp
+        INFOPLIST_FILE: WatchApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SDKROOT: watchos
+        TARGETED_DEVICE_FAMILY: "4"
+        SWIFT_VERSION: "5.0"
+        SKIP_INSTALL: YES
+        WATCHOS_DEPLOYMENT_TARGET: "10.0"
+        WKCompanionAppBundleIdentifier: com.biketaillight.companion
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+
+schemes:
+  iOSApp:
+    build:
+      targets:
+        iOSApp: all

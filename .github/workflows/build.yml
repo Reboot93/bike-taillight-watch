@@ -1,0 +1,56 @@
+name: Build Unsigned Watch IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure XcodeGen is installed
+        run: which xcodegen || brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Unsigned iOS + Embedded Watch App
+        run: |
+          xcodebuild \
+            -project BikeTaillightWatch.xcodeproj \
+            -scheme iOSApp \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Verify Embedded Watch Bundle and Package Unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/iOSApp.app"
+          if [ ! -d "$APP_PATH/Watch/WatchApp.app" ]; then
+            echo "ERROR: WatchApp.app was not embedded inside $APP_PATH/Watch/"
+            ls -la "$APP_PATH"
+            exit 1
+          fi
+          plutil -lint "$APP_PATH/Info.plist"
+          plutil -lint "$APP_PATH/Watch/WatchApp.app/Info.plist"
+          plutil -p "$APP_PATH/Watch/WatchApp.app/Info.plist"
+
+          rm -rf Payload BikeTaillightWatch-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry BikeTaillightWatch-unsigned.ipa Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BikeTaillightWatch-unsigned-ipa
+          path: BikeTaillightWatch-unsigned.ipa
