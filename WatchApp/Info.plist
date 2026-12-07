@@ -17,13 +17,17 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
+    <string>1.1</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
-    <string>Connect directly to the smart bike taillight over BLE to receive brake and sensor telemetry.</string>
+    <string>直连智能自行车尾灯 BLE 服务，实时接收传感器与刹车状态并触发手腕震动提醒。</string>
     <key>WKApplication</key>
     <true/>
+    <key>WKBackgroundModes</key>
+    <array>
+        <string>physical-therapy</string>
+    </array>
     <key>WKCompanionAppBundleIdentifier</key>
     <string>com.biketaillight.companion</string>
     <key>WKRunsIndependentlyOfCompanionApp</key>
