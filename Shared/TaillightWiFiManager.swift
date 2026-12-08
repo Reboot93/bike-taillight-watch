@@ -61,6 +61,7 @@ final class TaillightWiFiManager: NSObject {
     private var isPollMode = false
     private var pollInFlight = false
     private var consecutivePollFailures = 0
+    private var consecutiveReconnects = 0
 
     private var lastPacketUptime: TimeInterval = 0
     private var streamWatchdogTimer: Timer?
@@ -70,16 +71,7 @@ final class TaillightWiFiManager: NSObject {
 
     override init() {
         super.init()
-        let config = URLSessionConfiguration.ephemeral
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        config.waitsForConnectivity = false
-        config.allowsCellularAccess = false
-        config.allowsExpensiveNetworkAccess = true
-        config.allowsConstrainedNetworkAccess = true
-        config.timeoutIntervalForRequest = 3.0
-        config.httpMaximumConnectionsPerHost = 2
-        session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
+        session = makeSession()
     }
 
     deinit {
@@ -87,10 +79,33 @@ final class TaillightWiFiManager: NSObject {
         session.invalidateAndCancel()
     }
 
+    private func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        config.waitsForConnectivity = false
+        // 允许系统评估多路径/伴生代理（iPhone 连无网 SoftAP 时蜂窝仍为默认路由，设为 false 易直接触发 -1009）
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.timeoutIntervalForRequest = 3.0
+        config.httpMaximumConnectionsPerHost = 1
+        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
+    }
+
+    private func rebuildSession() {
+        session.invalidateAndCancel()
+        session = makeSession()
+    }
+
     func connect(host: String) {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         currentHost = trimmed.isEmpty ? "192.168.4.1" : trimmed
         shouldRun = true
+        consecutiveReconnects = 0
+        lastError = nil
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         stopActiveTransfers()
         startStreamAttempt()
         startConnectionWatchdog()
@@ -113,6 +128,8 @@ final class TaillightWiFiManager: NSObject {
         streamWatchdogTimer = nil
         pollTimer?.invalidate()
         pollTimer = nil
+        isPollMode = false
+        consecutivePollFailures = 0
         streamTask?.cancel()
         streamTask = nil
         pollTask?.cancel()
@@ -185,8 +202,10 @@ final class TaillightWiFiManager: NSObject {
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 2.5
 
-        let task = session.dataTask(with: req) { [weak self] data, response, error in
+        var task: URLSessionDataTask?
+        task = session.dataTask(with: req) { [weak self] data, response, error in
             guard let self = self else { return }
+            guard let task = task, task === self.pollTask else { return }
             self.pollInFlight = false
             guard self.shouldRun, self.isPollMode else { return }
 
@@ -196,6 +215,7 @@ final class TaillightWiFiManager: NSObject {
                let data = data,
                let pkt = TelemetryPacket(data: data) {
                 self.consecutivePollFailures = 0
+                self.consecutiveReconnects = 0
                 self.lastError = nil
                 let rttMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0)
                 self.latencyMs = max(1, rttMs)
@@ -203,6 +223,9 @@ final class TaillightWiFiManager: NSObject {
                 self.status = .polling
                 self.onPacket?(pkt)
             } else {
+                if let error = error as NSError?, error.code == NSURLErrorCancelled {
+                    return
+                }
                 self.consecutivePollFailures += 1
                 if let error = error as NSError? {
                     self.lastError = "WiFi(\(error.code)): \(error.localizedDescription)"
@@ -227,6 +250,9 @@ final class TaillightWiFiManager: NSObject {
                 if !self.isPollMode {
                     self.switchToPollMode()
                 } else {
+                    if self.lastError == nil {
+                        self.lastError = "WiFi 超时，未收到遥测数据"
+                    }
                     self.scheduleReconnect()
                 }
             }
@@ -236,6 +262,11 @@ final class TaillightWiFiManager: NSObject {
     private func scheduleReconnect() {
         guard shouldRun else { return }
         stopActiveTransfers()
+        consecutiveReconnects += 1
+        // 清理可能缓存了旧网络路径或权限拒绝状态的 URLSession
+        if consecutiveReconnects >= 2 {
+            rebuildSession()
+        }
         status = .reconnecting
         reconnectWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -269,6 +300,7 @@ final class TaillightWiFiManager: NSObject {
             if let pkt = TelemetryPacket(data: payload) {
                 streamWatchdogTimer?.invalidate()
                 streamWatchdogTimer = nil
+                consecutiveReconnects = 0
                 lastError = nil
                 lastPacketUptime = ProcessInfo.processInfo.systemUptime
                 if status != .streaming {

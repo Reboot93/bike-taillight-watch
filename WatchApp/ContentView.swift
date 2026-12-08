@@ -109,12 +109,21 @@ private struct DashboardPage: View {
                     runtime.startSession()
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: stateIcon)
-                        .font(.system(size: 20, weight: .bold))
-                    Text(stateTitle)
-                        .font(.system(size: 18, weight: .heavy, design: .rounded))
-                        .lineLimit(1)
+                VStack(spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: stateIcon)
+                            .font(.system(size: 20, weight: .bold))
+                        Text(stateTitle)
+                            .font(.system(size: 18, weight: .heavy, design: .rounded))
+                            .lineLimit(1)
+                    }
+                    if !store.isConnected, let err = store.lastError {
+                        Text(err)
+                            .font(.system(size: 9))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .opacity(0.85)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
