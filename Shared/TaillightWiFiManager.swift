@@ -38,9 +38,18 @@ final class TaillightWiFiManager: NSObject {
         }
     }
 
+    private(set) var lastError: String? {
+        didSet {
+            if lastError != oldValue {
+                onErrorChange?(lastError)
+            }
+        }
+    }
+
     var onPacket: ((TelemetryPacket) -> Void)?
     var onStatusChange: ((WiFiConnectionStatus) -> Void)?
     var onLatencyChange: ((Int) -> Void)?
+    var onErrorChange: ((String?) -> Void)?
 
     private var session: URLSession!
     private var streamTask: URLSessionDataTask?
@@ -51,6 +60,7 @@ final class TaillightWiFiManager: NSObject {
     private var shouldRun = false
     private var isPollMode = false
     private var pollInFlight = false
+    private var consecutivePollFailures = 0
 
     private var lastPacketUptime: TimeInterval = 0
     private var streamWatchdogTimer: Timer?
@@ -64,6 +74,9 @@ final class TaillightWiFiManager: NSObject {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
         config.waitsForConnectivity = false
+        config.allowsCellularAccess = false
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         config.timeoutIntervalForRequest = 3.0
         config.httpMaximumConnectionsPerHost = 2
         session = URLSession(configuration: config, delegate: self, delegateQueue: .main)
@@ -92,6 +105,7 @@ final class TaillightWiFiManager: NSObject {
         reconnectWorkItem = nil
         status = .disconnected
         latencyMs = 0
+        lastError = nil
     }
 
     private func stopActiveTransfers() {
@@ -119,6 +133,7 @@ final class TaillightWiFiManager: NSObject {
         }
 
         isPollMode = false
+        consecutivePollFailures = 0
         rxBuffer.removeAll(keepingCapacity: true)
         status = .connecting
         lastPacketUptime = ProcessInfo.processInfo.systemUptime
@@ -134,9 +149,9 @@ final class TaillightWiFiManager: NSObject {
 
     private func startProxyFallbackWatchdog() {
         streamWatchdogTimer?.invalidate()
-        streamWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in
+        streamWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
             guard let self = self, self.shouldRun, !self.isPollMode else { return }
-            // 若收到 HTTP 200 后 600ms 仍未收到首帧，说明系统代理正在攒包缓冲，自动切到 /telem Keep-Alive
+            // 若收到 HTTP 200 后 800ms 仍未收到首帧，自动切到 /telem Keep-Alive 轮询
             self.switchToPollMode()
         }
     }
@@ -150,7 +165,7 @@ final class TaillightWiFiManager: NSObject {
         rxBuffer.removeAll(keepingCapacity: true)
 
         isPollMode = true
-        status = .polling
+        consecutivePollFailures = 0
         pollInFlight = false
         lastPacketUptime = ProcessInfo.processInfo.systemUptime
 
@@ -180,11 +195,23 @@ final class TaillightWiFiManager: NSObject {
                error == nil,
                let data = data,
                let pkt = TelemetryPacket(data: data) {
+                self.consecutivePollFailures = 0
+                self.lastError = nil
                 let rttMs = Int((ProcessInfo.processInfo.systemUptime - startUptime) * 1000.0)
                 self.latencyMs = max(1, rttMs)
                 self.lastPacketUptime = ProcessInfo.processInfo.systemUptime
                 self.status = .polling
                 self.onPacket?(pkt)
+            } else {
+                self.consecutivePollFailures += 1
+                if let error = error as NSError? {
+                    self.lastError = "WiFi(\(error.code)): \(error.localizedDescription)"
+                } else if let http = response as? HTTPURLResponse {
+                    self.lastError = "HTTP \(http.statusCode)"
+                }
+                if self.consecutivePollFailures >= 4 {
+                    self.scheduleReconnect()
+                }
             }
         }
         pollTask = task
@@ -196,8 +223,12 @@ final class TaillightWiFiManager: NSObject {
         connectionWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self = self, self.shouldRun else { return }
             let elapsed = ProcessInfo.processInfo.systemUptime - self.lastPacketUptime
-            if elapsed > 1.8 && self.status != .reconnecting {
-                self.scheduleReconnect()
+            if elapsed > 3.5 && self.status != .reconnecting {
+                if !self.isPollMode {
+                    self.switchToPollMode()
+                } else {
+                    self.scheduleReconnect()
+                }
             }
         }
     }
@@ -238,6 +269,7 @@ final class TaillightWiFiManager: NSObject {
             if let pkt = TelemetryPacket(data: payload) {
                 streamWatchdogTimer?.invalidate()
                 streamWatchdogTimer = nil
+                lastError = nil
                 lastPacketUptime = ProcessInfo.processInfo.systemUptime
                 if status != .streaming {
                     status = .streaming
@@ -266,8 +298,11 @@ extension TaillightWiFiManager: URLSessionDataDelegate {
             startProxyFallbackWatchdog()
             completionHandler(.allow)
         } else {
+            if let http = response as? HTTPURLResponse {
+                lastError = "HTTP \(http.statusCode)"
+            }
             completionHandler(.cancel)
-            scheduleReconnect()
+            switchToPollMode()
         }
     }
 
@@ -279,6 +314,12 @@ extension TaillightWiFiManager: URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard task === streamTask, shouldRun, !isPollMode else { return }
-        scheduleReconnect()
+        if let err = error as NSError? {
+            if err.code != NSURLErrorCancelled {
+                lastError = "WiFi(\(err.code)): \(err.localizedDescription)"
+            }
+        }
+        // /stream 失败时优先降级到 /telem 短轮询，避免无限重连 /stream
+        switchToPollMode()
     }
 }

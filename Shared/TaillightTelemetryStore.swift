@@ -26,6 +26,7 @@ final class TaillightTelemetryStore: ObservableObject {
     @Published private(set) var statusLabel: String = "连接中..."
     @Published private(set) var signalLabel: String = "--"
     @Published private(set) var transportBadge: String = "WiFi"
+    @Published private(set) var lastError: String? = nil
 
     @Published private(set) var packet: TelemetryPacket = .empty
     @Published private(set) var packetRateHz: Int = 0
@@ -110,6 +111,10 @@ final class TaillightTelemetryStore: ObservableObject {
         wifiManager.onLatencyChange = { [weak self] _ in
             self?.syncConnectionStatus()
         }
+        wifiManager.onErrorChange = { [weak self] err in
+            guard let self = self, self.connectionMode == .wifi else { return }
+            self.lastError = err
+        }
 
         bleManager.onPacket = { [weak self] pkt in
             guard let self = self, self.connectionMode == .ble else { return }
@@ -127,6 +132,7 @@ final class TaillightTelemetryStore: ObservableObject {
         resetEdgeTracking()
         packetRateHz = 0
         packetsInWindow = 0
+        lastError = nil
 
         switch mode {
         case .wifi:

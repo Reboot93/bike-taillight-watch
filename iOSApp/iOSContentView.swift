@@ -54,8 +54,9 @@ struct iOSContentView: View {
                                 Text(stateTitle)
                                     .font(.system(size: 28, weight: .heavy, design: .rounded))
                                 if !store.isConnected {
-                                    Text("点击立即重连尾灯")
+                                    Text(store.lastError ?? "点击立即重连尾灯")
                                         .font(.caption)
+                                        .lineLimit(2)
                                         .opacity(0.85)
                                 }
                             }

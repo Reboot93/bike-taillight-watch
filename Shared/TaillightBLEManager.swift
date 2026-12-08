@@ -51,6 +51,7 @@ final class TaillightBLEManager: NSObject {
     private var telemetryChar: CBCharacteristic?
 
     private var shouldAutoReconnect = false
+    private var reconnectFailCount = 0
     private var rssiTimer: Timer?
     private var reconnectWorkItem: DispatchWorkItem?
 
@@ -92,10 +93,24 @@ final class TaillightBLEManager: NSObject {
             mgr.cancelPeripheralConnection(existing)
         }
 
+        // 先检查系统层是否已存在该服务的连接（例如被其他工具/系统蓝牙占用的外设）
+        let connected = mgr.retrieveConnectedPeripherals(withServices: [Self.serviceUUID, Self.legacyServiceUUID])
+        if let matched = connected.first(where: { p in
+            let n = (p.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return n.isEmpty || n == Self.targetName
+        }) {
+            self.peripheral = matched
+            self.status = .connecting
+            matched.delegate = self
+            mgr.connect(matched, options: nil)
+            return
+        }
+
         status = .scanning
+        // 前台扫描不过滤 Service UUID，避免部分 iOS/watchOS 设备因广播包缓存或 16-bit UUID 匹配失败而漏搜
         mgr.scanForPeripherals(
-            withServices: [Self.serviceUUID, Self.legacyServiceUUID],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            withServices: nil,
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
     }
 
@@ -143,13 +158,21 @@ extension TaillightBLEManager: CBCentralManagerDelegate {
         advertisementData: [String: Any],
         rssi RSSI: NSNumber
     ) {
-        let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        let name = advName ?? peripheral.name ?? ""
-        if !name.isEmpty && name != Self.targetName {
+        let advServices = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? []
+        let hasTargetService = advServices.contains(Self.serviceUUID) || advServices.contains(Self.legacyServiceUUID)
+
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cachedName = (peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTargetName = advName.caseInsensitiveCompare(Self.targetName) == .orderedSame
+            || cachedName.caseInsensitiveCompare(Self.targetName) == .orderedSame
+
+        guard hasTargetService || hasTargetName else {
             return
         }
 
         central.stopScan()
+        self.reconnectFailCount = 0
         self.peripheral = peripheral
         self.rssi = RSSI.intValue
         self.status = .connecting
@@ -158,6 +181,7 @@ extension TaillightBLEManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        reconnectFailCount = 0
         status = .connected
         startRSSITimer()
         peripheral.delegate = self
@@ -166,6 +190,10 @@ extension TaillightBLEManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        reconnectFailCount += 1
+        if reconnectFailCount >= 2 {
+            self.peripheral = nil
+        }
         status = .disconnected
         scheduleReconnect()
     }
