@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import Network
+#endif
 
 enum WiFiConnectionStatus: Equatable {
     case disconnected
@@ -51,52 +54,43 @@ final class TaillightWiFiManager: NSObject {
     var onLatencyChange: ((Int) -> Void)?
     var onErrorChange: ((String?) -> Void)?
 
-    private var session: URLSession!
-    private var streamTask: URLSessionDataTask?
-    private var pollTask: URLSessionDataTask?
     private var rxBuffer = Data()
-
     private var currentHost = "192.168.4.1"
     private var shouldRun = false
-    private var isPollMode = false
-    private var pollInFlight = false
-    private var consecutivePollFailures = 0
     private var consecutiveReconnects = 0
-    private var pollGeneration = 0
 
     private var lastPacketUptime: TimeInterval = 0
-    private var streamWatchdogTimer: Timer?
-    private var pollTimer: Timer?
     private var connectionWatchdogTimer: Timer?
     private var reconnectWorkItem: DispatchWorkItem?
 
+    #if os(iOS)
+    private var nwConnection: NWConnection?
+    private var httpHeaderParsed = false
+    private var useUnconstrainedInterface = false
+    #else
+    private var session: URLSession!
+    private var streamTask: URLSessionDataTask?
+    private var pollTask: URLSessionDataTask?
+    private var isPollMode = false
+    private var pollInFlight = false
+    private var consecutivePollFailures = 0
+    private var pollGeneration = 0
+    private var streamWatchdogTimer: Timer?
+    private var pollTimer: Timer?
+    #endif
+
     override init() {
         super.init()
+        #if os(watchOS)
         session = makeSession()
+        #endif
     }
 
     deinit {
         disconnect()
+        #if os(watchOS)
         session.invalidateAndCancel()
-    }
-
-    private func makeSession() -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.urlCache = nil
-        config.waitsForConnectivity = false
-        // 允许系统评估多路径/伴生代理（iPhone 连无网 SoftAP 时蜂窝仍为默认路由，设为 false 易直接触发 -1009）
-        config.allowsCellularAccess = true
-        config.allowsExpensiveNetworkAccess = true
-        config.allowsConstrainedNetworkAccess = true
-        config.timeoutIntervalForRequest = 3.0
-        config.httpMaximumConnectionsPerHost = 1
-        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
-    }
-
-    private func rebuildSession() {
-        session.invalidateAndCancel()
-        session = makeSession()
+        #endif
     }
 
     func connect(host: String) {
@@ -107,6 +101,9 @@ final class TaillightWiFiManager: NSObject {
         lastError = nil
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        #if os(iOS)
+        useUnconstrainedInterface = false
+        #endif
         stopActiveTransfers()
         startStreamAttempt()
         startConnectionWatchdog()
@@ -125,6 +122,12 @@ final class TaillightWiFiManager: NSObject {
     }
 
     private func stopActiveTransfers() {
+        #if os(iOS)
+        nwConnection?.stateUpdateHandler = nil
+        nwConnection?.cancel()
+        nwConnection = nil
+        httpHeaderParsed = false
+        #else
         streamWatchdogTimer?.invalidate()
         streamWatchdogTimer = nil
         pollTimer?.invalidate()
@@ -137,12 +140,280 @@ final class TaillightWiFiManager: NSObject {
         pollTask?.cancel()
         pollTask = nil
         pollInFlight = false
+        #endif
         rxBuffer.removeAll(keepingCapacity: true)
+    }
+
+    private func startConnectionWatchdog() {
+        connectionWatchdogTimer?.invalidate()
+        connectionWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self, self.shouldRun else { return }
+            let elapsed = ProcessInfo.processInfo.systemUptime - self.lastPacketUptime
+            #if os(iOS)
+            if elapsed > 4.5 && self.status != .reconnecting {
+                if self.lastError == nil {
+                    self.lastError = "WiFi 连接超时，未收到尾灯数据"
+                }
+                self.scheduleReconnect()
+            }
+            #else
+            if elapsed > 4.5 && self.status != .reconnecting {
+                if !self.isPollMode {
+                    self.switchToPollMode()
+                } else {
+                    if self.lastError == nil {
+                        self.lastError = "WiFi 超时，未收到遥测数据"
+                    }
+                    self.scheduleReconnect()
+                }
+            }
+            #endif
+        }
+    }
+
+    private func scheduleReconnect() {
+        guard shouldRun else { return }
+        stopActiveTransfers()
+        consecutiveReconnects += 1
+        #if os(iOS)
+        // 常规 AP 模式强制走 WiFi；若失败则在无接口约束模式下交替尝试以兼容个人热点 STA 模式
+        if consecutiveReconnects >= 2 {
+            useUnconstrainedInterface.toggle()
+        }
+        #else
+        if consecutiveReconnects >= 2 {
+            rebuildSession()
+        }
+        #endif
+        status = .reconnecting
+        reconnectWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.shouldRun else { return }
+            self.startStreamAttempt()
+        }
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+    }
+
+    private func parseStreamBuffer() {
+        // 定长 23 Bytes: [0xAA, 0x55] + 20B payload + 1B XOR checksum
+        while rxBuffer.count >= 23 {
+            if rxBuffer[0] != 0xAA || rxBuffer[1] != 0x55 {
+                rxBuffer.removeFirst(1)
+                continue
+            }
+
+            var csum: UInt8 = 0
+            for i in 2..<22 {
+                csum ^= rxBuffer[i]
+            }
+            if csum != rxBuffer[22] {
+                rxBuffer.removeFirst(1)
+                continue
+            }
+
+            let payload = Data(rxBuffer[2..<22])
+            rxBuffer.removeFirst(23)
+
+            if let pkt = TelemetryPacket(data: payload) {
+                #if os(watchOS)
+                streamWatchdogTimer?.invalidate()
+                streamWatchdogTimer = nil
+                #endif
+                consecutiveReconnects = 0
+                lastError = nil
+                lastPacketUptime = ProcessInfo.processInfo.systemUptime
+                if status != .streaming {
+                    status = .streaming
+                }
+                onPacket?(pkt)
+            }
+        }
+    }
+}
+
+// MARK: - iOS: NWConnection 直连 WiFi TCP (/stream)
+#if os(iOS)
+extension TaillightWiFiManager {
+    private func parseHostAndPort() -> (host: String, port: UInt16)? {
+        let base = currentHost.contains("://") ? currentHost : "http://\(currentHost)"
+        guard let url = URL(string: base), let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        let portVal = url.port ?? 80
+        let clamped = UInt16(clamping: max(1, min(65535, portVal)))
+        return (host, clamped)
+    }
+
+    private func startStreamAttempt() {
+        guard shouldRun,
+              let target = parseHostAndPort(),
+              let nwPort = NWEndpoint.Port(rawValue: target.port) else {
+            lastError = "无效的尾灯地址: \(currentHost)"
+            status = .disconnected
+            return
+        }
+
+        httpHeaderParsed = false
+        rxBuffer.removeAll(keepingCapacity: true)
+        status = .connecting
+        lastPacketUptime = ProcessInfo.processInfo.systemUptime
+
+        let params = NWParameters.tcp
+        if !useUnconstrainedInterface {
+            // 绕开 URLSession 无网 WiFi 预检拦截，直接绑定到 WiFi 接口 (en0)
+            params.requiredInterfaceType = .wifi
+            params.prohibitExpensivePaths = true
+            params.prohibitConstrainedPaths = true
+        }
+
+        let conn = NWConnection(
+            host: NWEndpoint.Host(target.host),
+            port: nwPort,
+            using: params
+        )
+        nwConnection = conn
+
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn, self.nwConnection === conn, self.shouldRun else { return }
+            switch state {
+            case .ready:
+                let hostHdr = target.port == 80 ? target.host : "\(target.host):\(target.port)"
+                let req = "GET /stream HTTP/1.1\r\nHost: \(hostHdr)\r\nConnection: close\r\n\r\n"
+                conn.send(content: Data(req.utf8), completion: .contentProcessed { [weak self, weak conn] err in
+                    guard let self = self, let conn = conn, self.nwConnection === conn, self.shouldRun else { return }
+                    if let err = err {
+                        self.lastError = "WiFi发送失败: \(err.localizedDescription)"
+                        self.scheduleReconnect()
+                    }
+                })
+                self.receiveNextChunk(on: conn)
+            case .waiting(let err):
+                if let reason = conn.currentPath?.unsatisfiedReason {
+                    switch reason {
+                    case .localNetworkDenied:
+                        self.lastError = "本地网络权限未开启，请到 设置→隐私与安全性→本地网络 开启 TailLight"
+                    case .wifiDenied:
+                        self.lastError = "WiFi 权限不可用"
+                    case .notAvailable:
+                        self.lastError = "未连接尾灯 WiFi (\(target.host))"
+                    default:
+                        self.lastError = "等待 WiFi (\(err.localizedDescription))"
+                    }
+                } else {
+                    self.lastError = "等待 WiFi (\(err.localizedDescription))"
+                }
+            case .failed(let err):
+                self.lastError = "WiFi连接失败: \(err.localizedDescription)"
+                self.scheduleReconnect()
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: .main)
+    }
+
+    private func receiveNextChunk(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self = self, let conn = conn, self.nwConnection === conn, self.shouldRun else { return }
+
+            if let data = data, !data.isEmpty {
+                self.handleRawTCPBytes(data)
+            }
+
+            if let error = error {
+                self.lastError = "WiFi接收失败: \(error.localizedDescription)"
+                self.scheduleReconnect()
+                return
+            }
+
+            if isComplete {
+                self.lastError = "尾灯断开连接"
+                self.scheduleReconnect()
+                return
+            }
+
+            self.receiveNextChunk(on: conn)
+        }
+    }
+
+    private func handleRawTCPBytes(_ data: Data) {
+        rxBuffer.append(data)
+
+        if !httpHeaderParsed {
+            let separator = Data([0x0D, 0x0A, 0x0D, 0x0A])
+            guard let range = rxBuffer.range(of: separator) else {
+                if rxBuffer.count > 4096 {
+                    lastError = "HTTP 响应头异常"
+                    scheduleReconnect()
+                }
+                return
+            }
+
+            let headerData = rxBuffer[..<range.lowerBound]
+            let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+            rxBuffer.removeSubrange(..<range.upperBound)
+            httpHeaderParsed = true
+
+            if !headerStr.contains(" 200 ") {
+                let firstLine = headerStr.components(separatedBy: "\r\n").first ?? "HTTP 错误"
+                lastError = firstLine
+                scheduleReconnect()
+                return
+            }
+
+            let rttMs = Int((ProcessInfo.processInfo.systemUptime - lastPacketUptime) * 1000.0)
+            latencyMs = max(1, rttMs)
+        }
+
+        parseStreamBuffer()
+    }
+}
+#endif
+
+// MARK: - watchOS: URLSession (/stream + /telem Keep-Alive 降级)
+#if os(watchOS)
+extension TaillightWiFiManager: URLSessionDataDelegate {
+    private func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        // watchOS 无外网热点/伴生代理下避免立即抛出 -1009
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForResource = 5.0
+        config.timeoutIntervalForRequest = 3.0
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        config.httpMaximumConnectionsPerHost = 1
+        return URLSession(configuration: config, delegate: self, delegateQueue: .main)
+    }
+
+    private func rebuildSession() {
+        session.invalidateAndCancel()
+        session = makeSession()
     }
 
     private func makeURL(path: String) -> URL? {
         let base = currentHost.contains("://") ? currentHost : "http://\(currentHost)"
         return URL(string: "\(base)\(path)")
+    }
+
+    private func formatError(_ error: NSError) -> String {
+        if error.code == NSURLErrorNotConnectedToInternet {
+            if let pathObj = error.userInfo["_NSURLErrorNWPathKey"] {
+                let pathDesc = String(describing: pathObj)
+                if pathDesc.localizedCaseInsensitiveContains("Local network") {
+                    return "WiFi(-1009): 本地网络权限被拒，请在iPhone设置开启"
+                }
+                return "WiFi(-1009): \(pathDesc)"
+            }
+            if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+                return "WiFi(-1009/\(underlying.code)): \(underlying.localizedDescription)"
+            }
+        }
+        return "WiFi(\(error.code)): \(error.localizedDescription)"
     }
 
     private func startStreamAttempt() {
@@ -170,7 +441,6 @@ final class TaillightWiFiManager: NSObject {
         streamWatchdogTimer?.invalidate()
         streamWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
             guard let self = self, self.shouldRun, !self.isPollMode else { return }
-            // 若收到 HTTP 200 后 800ms 仍未收到首帧，自动切到 /telem Keep-Alive 轮询
             self.switchToPollMode()
         }
     }
@@ -230,7 +500,7 @@ final class TaillightWiFiManager: NSObject {
                 }
                 self.consecutivePollFailures += 1
                 if let error = error as NSError? {
-                    self.lastError = "WiFi(\(error.code)): \(error.localizedDescription)"
+                    self.lastError = self.formatError(error)
                 } else if let http = response as? HTTPURLResponse {
                     self.lastError = "HTTP \(http.statusCode)"
                 }
@@ -243,79 +513,13 @@ final class TaillightWiFiManager: NSObject {
         task.resume()
     }
 
-    private func startConnectionWatchdog() {
-        connectionWatchdogTimer?.invalidate()
-        connectionWatchdogTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            guard let self = self, self.shouldRun else { return }
-            let elapsed = ProcessInfo.processInfo.systemUptime - self.lastPacketUptime
-            if elapsed > 3.5 && self.status != .reconnecting {
-                if !self.isPollMode {
-                    self.switchToPollMode()
-                } else {
-                    if self.lastError == nil {
-                        self.lastError = "WiFi 超时，未收到遥测数据"
-                    }
-                    self.scheduleReconnect()
-                }
-            }
-        }
-    }
-
-    private func scheduleReconnect() {
+    func urlSession(_ session: URLSession, taskIsWaitingForConnectivity task: URLSessionTask) {
         guard shouldRun else { return }
-        stopActiveTransfers()
-        consecutiveReconnects += 1
-        // 清理可能缓存了旧网络路径或权限拒绝状态的 URLSession
-        if consecutiveReconnects >= 2 {
-            rebuildSession()
-        }
-        status = .reconnecting
-        reconnectWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.shouldRun else { return }
-            self.startStreamAttempt()
-        }
-        reconnectWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
-    }
-
-    private func parseStreamBuffer() {
-        // 定长 23 Bytes: [0xAA, 0x55] + 20B payload + 1B XOR checksum
-        while rxBuffer.count >= 23 {
-            if rxBuffer[0] != 0xAA || rxBuffer[1] != 0x55 {
-                rxBuffer.removeFirst(1)
-                continue
-            }
-
-            var csum: UInt8 = 0
-            for i in 2..<22 {
-                csum ^= rxBuffer[i]
-            }
-            if csum != rxBuffer[22] {
-                rxBuffer.removeFirst(1)
-                continue
-            }
-
-            let payload = Data(rxBuffer[2..<22])
-            rxBuffer.removeFirst(23)
-
-            if let pkt = TelemetryPacket(data: payload) {
-                streamWatchdogTimer?.invalidate()
-                streamWatchdogTimer = nil
-                consecutiveReconnects = 0
-                lastError = nil
-                lastPacketUptime = ProcessInfo.processInfo.systemUptime
-                if status != .streaming {
-                    status = .streaming
-                }
-                onPacket?(pkt)
-            }
+        if lastError == nil {
+            lastError = "Watch 等待网络路径 (请确认Watch直连热点或iPhone本地网络权限)"
         }
     }
-}
 
-// MARK: - URLSessionDataDelegate
-extension TaillightWiFiManager: URLSessionDataDelegate {
     func urlSession(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
@@ -348,12 +552,10 @@ extension TaillightWiFiManager: URLSessionDataDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard task === streamTask, shouldRun, !isPollMode else { return }
-        if let err = error as NSError? {
-            if err.code != NSURLErrorCancelled {
-                lastError = "WiFi(\(err.code)): \(err.localizedDescription)"
-            }
+        if let err = error as NSError?, err.code != NSURLErrorCancelled {
+            lastError = formatError(err)
         }
-        // /stream 失败时优先降级到 /telem 短轮询，避免无限重连 /stream
         switchToPollMode()
     }
 }
+#endif
