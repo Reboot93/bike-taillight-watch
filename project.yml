@@ -11,6 +11,7 @@ targets:
     platform: iOS
     sources:
       - path: iOSApp
+      - path: Shared
     settings:
       base:
         PRODUCT_NAME: iOSApp
@@ -33,6 +34,7 @@ targets:
     platform: watchOS
     sources:
       - path: WatchApp
+      - path: Shared
     settings:
       base:
         PRODUCT_NAME: WatchApp

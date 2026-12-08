@@ -2,17 +2,18 @@ import SwiftUI
 import WatchKit
 
 struct ContentView: View {
-    @StateObject private var ble = TaillightBLEManager()
+    @ObservedObject var store: TaillightTelemetryStore
     @StateObject private var runtime = RuntimeSessionManager()
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
 
     var body: some View {
         TabView {
-            DashboardPage(ble: ble, runtime: runtime, isDimmed: isLuminanceReduced)
-            SensorSettingsPage(ble: ble, runtime: runtime)
+            DashboardPage(store: store, runtime: runtime, isDimmed: isLuminanceReduced)
+            SensorSettingsPage(store: store, runtime: runtime)
         }
         .tabViewStyle(.page)
         .onAppear {
+            store.startIfNeeded()
             runtime.startSession()
         }
     }
@@ -20,13 +21,13 @@ struct ContentView: View {
 
 // MARK: - Page 1: 实时骑行主仪表盘
 private struct DashboardPage: View {
-    @ObservedObject var ble: TaillightBLEManager
+    @ObservedObject var store: TaillightTelemetryStore
     @ObservedObject var runtime: RuntimeSessionManager
     let isDimmed: Bool
 
     private var stateColor: Color {
-        guard ble.status == .connected else { return .orange }
-        let p = ble.packet
+        guard store.isConnected else { return .orange }
+        let p = store.packet
         if p.brakeActiveDisplay { return .red }
         if p.isLaunching { return .mint }
         if p.isStopped { return .yellow }
@@ -34,8 +35,8 @@ private struct DashboardPage: View {
     }
 
     private var stateTitle: String {
-        guard ble.status == .connected else { return ble.status.label }
-        let p = ble.packet
+        guard store.isConnected else { return store.statusLabel }
+        let p = store.packet
         if !p.isCalibrated { return "IMU 校准中" }
         if p.brakeActiveDisplay { return "刹 车 中" }
         if p.isLaunching { return "起 步 ↑" }
@@ -44,8 +45,8 @@ private struct DashboardPage: View {
     }
 
     private var stateIcon: String {
-        guard ble.status == .connected else { return "antenna.radiowaves.left.and.right" }
-        let p = ble.packet
+        guard store.isConnected else { return "antenna.radiowaves.left.and.right" }
+        let p = store.packet
         if p.brakeActiveDisplay { return "exclamationmark.octagon.fill" }
         if p.isLaunching { return "arrow.up.circle.fill" }
         if p.isStopped { return "pause.circle.fill" }
@@ -57,27 +58,36 @@ private struct DashboardPage: View {
             // 1. 顶部连接与保活状态栏
             HStack(spacing: 4) {
                 Circle()
-                    .fill(ble.status == .connected ? Color.green : Color.orange)
+                    .fill(store.isConnected ? Color.green : Color.orange)
                     .frame(width: 7, height: 7)
 
-                if ble.status == .connected {
-                    Text("\(ble.packetRateHz)Hz")
+                Text(store.transportBadge)
+                    .font(.system(size: 9, weight: .bold, design: .rounded))
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(
+                        (store.connectionMode == .wifi ? Color.blue : Color.indigo).opacity(0.35)
+                    )
+                    .cornerRadius(4)
+
+                if store.isConnected {
+                    Text("\(store.packetRateHz)Hz")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                    Text("\(ble.rssi)dB")
+                    Text(store.signalLabel)
                         .font(.system(size: 10, design: .rounded))
                         .foregroundColor(.secondary)
                         .monospacedDigit()
                 } else {
-                    Text(ble.status.label)
-                        .font(.system(size: 11))
+                    Text(store.statusLabel)
+                        .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
 
                 Spacer()
 
-                if ble.packet.isShockGate && ble.status == .connected {
+                if store.packet.isShockGate && store.isConnected {
                     Text("抗振")
                         .font(.system(size: 9, weight: .bold))
                         .padding(.horizontal, 4)
@@ -93,8 +103,8 @@ private struct DashboardPage: View {
 
             // 2. 核心状态大横幅 (刹车全红高对比提醒, 点击未连接时立即重连)
             Button {
-                if ble.status != .connected {
-                    ble.startScan()
+                if !store.isConnected {
+                    store.reconnect()
                 } else if runtime.expiringSoon {
                     runtime.startSession()
                 }
@@ -108,11 +118,11 @@ private struct DashboardPage: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-                .foregroundColor(ble.packet.brakeActiveDisplay && !isDimmed ? .white : stateColor)
+                .foregroundColor(store.packet.brakeActiveDisplay && !isDimmed ? .white : stateColor)
                 .background(
                     RoundedRectangle(cornerRadius: 12)
                         .fill(
-                            ble.packet.brakeActiveDisplay && !isDimmed
+                            store.packet.brakeActiveDisplay && !isDimmed
                                 ? Color.red
                                 : stateColor.opacity(isDimmed ? 0.12 : 0.22)
                         )
@@ -123,17 +133,17 @@ private struct DashboardPage: View {
             // 3. 净减速度 G 值 + Δv 刹车积分进度条
             VStack(spacing: 3) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(String(format: "%+.2f", ble.packet.netDecelG))
+                    Text(String(format: "%+.2f", store.packet.netDecelG))
                         .font(.system(size: 26, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundColor(ble.packet.brakeActiveDisplay ? .red : .primary)
+                        .foregroundColor(store.packet.brakeActiveDisplay ? .red : .primary)
                     Text("g")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(.secondary)
 
                     Spacer()
 
-                    Text(String(format: "Δv %3.0f%%", ble.packet.brakeProgress * 100))
+                    Text(String(format: "Δv %3.0f%%", store.packet.brakeProgress * 100))
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
                         .foregroundColor(.secondary)
@@ -145,8 +155,8 @@ private struct DashboardPage: View {
                             Capsule()
                                 .fill(Color.white.opacity(0.14))
                             Capsule()
-                                .fill(barColor(progress: ble.packet.brakeProgress, braking: ble.packet.brakeActiveDisplay))
-                                .frame(width: max(4, geo.size.width * CGFloat(ble.packet.brakeProgress)))
+                                .fill(barColor(progress: store.packet.brakeProgress, braking: store.packet.brakeActiveDisplay))
+                                .frame(width: max(4, geo.size.width * CGFloat(store.packet.brakeProgress)))
                         }
                     }
                     .frame(height: 6)
@@ -157,15 +167,15 @@ private struct DashboardPage: View {
 
             // 4. 底部三栏关键指标 (刹车计数 / 峰值G / 坡度角)
             HStack(spacing: 4) {
-                MetricCell(title: "刹车", value: "\(ble.brakeCount)")
-                MetricCell(title: "峰值G", value: String(format: "%.2f", ble.peakBrakeG))
-                MetricCell(title: "坡度", value: String(format: "%+.0f°", ble.packet.slopeDegrees))
+                MetricCell(title: "刹车", value: "\(store.brakeCount)")
+                MetricCell(title: "峰值G", value: String(format: "%.2f", store.peakBrakeG))
+                MetricCell(title: "坡度", value: String(format: "%+.0f°", store.packet.slopeDegrees))
             }
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(
-            ble.packet.brakeActiveDisplay && !isDimmed
+            store.packet.brakeActiveDisplay && !isDimmed
                 ? Color.red.opacity(0.22)
                 : Color.clear
         )
@@ -199,26 +209,77 @@ private struct MetricCell: View {
     }
 }
 
-// MARK: - Page 2: 六轴传感器详情与控制面板
+// MARK: - Page 2: 连接模式、六轴传感器详情与控制面板
 private struct SensorSettingsPage: View {
-    @ObservedObject var ble: TaillightBLEManager
+    @ObservedObject var store: TaillightTelemetryStore
     @ObservedObject var runtime: RuntimeSessionManager
+    @State private var hostInput: String = ""
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
+                Text("无线连接通道")
+                    .font(.footnote.bold())
+                    .foregroundColor(.secondary)
+
+                HStack(spacing: 6) {
+                    ForEach(ConnectionMode.allCases) { mode in
+                        Button {
+                            store.setMode(mode)
+                        } label: {
+                            Text(mode.title)
+                                .font(.system(size: 13, weight: .bold, design: .rounded))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(store.connectionMode == mode ? Color.blue : Color.white.opacity(0.10))
+                                )
+                                .foregroundColor(store.connectionMode == mode ? .white : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if store.connectionMode == .wifi {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("尾灯地址 (默认 AP 192.168.4.1)")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                        TextField("192.168.4.1", text: $hostInput)
+                            .font(.system(size: 12, design: .monospaced))
+                            .onSubmit {
+                                store.updateWiFiHost(hostInput)
+                            }
+                        HStack(spacing: 6) {
+                            Button("应用IP") {
+                                store.updateWiFiHost(hostInput)
+                            }
+                            .font(.caption2)
+                            Button("默认AP") {
+                                hostInput = "192.168.4.1"
+                                store.resetDefaultWiFiHost()
+                            }
+                            .font(.caption2)
+                        }
+                    }
+                    .padding(6)
+                    .background(Color.white.opacity(0.08))
+                    .cornerRadius(10)
+                }
+
                 Text("传感器实时遥测")
                     .font(.footnote.bold())
                     .foregroundColor(.secondary)
 
                 VStack(spacing: 4) {
-                    SensorRow(label: "前向 Ax", value: String(format: "%+.3f g", ble.packet.axG))
-                    SensorRow(label: "侧向 Ay", value: String(format: "%+.3f g", ble.packet.ayG))
-                    SensorRow(label: "垂向 Az", value: String(format: "%+.3f g", ble.packet.azG))
-                    SensorRow(label: "俯仰陀螺", value: String(format: "%+.1f °/s", ble.packet.pitchRateDps))
-                    SensorRow(label: "重力基线", value: String(format: "%+.3f g", ble.packet.gBaseG))
-                    SensorRow(label: "路面振动", value: String(format: "%.0f mg", ble.packet.vibrationG * 1000))
-                    SensorRow(label: "起步次数", value: "\(ble.launchCount) 次")
+                    SensorRow(label: "前向 Ax", value: String(format: "%+.3f g", store.packet.axG))
+                    SensorRow(label: "侧向 Ay", value: String(format: "%+.3f g", store.packet.ayG))
+                    SensorRow(label: "垂向 Az", value: String(format: "%+.3f g", store.packet.azG))
+                    SensorRow(label: "俯仰陀螺", value: String(format: "%+.1f °/s", store.packet.pitchRateDps))
+                    SensorRow(label: "重力基线", value: String(format: "%+.3f g", store.packet.gBaseG))
+                    SensorRow(label: "路面振动", value: String(format: "%.0f mg", store.packet.vibrationG * 1000))
+                    SensorRow(label: "起步次数", value: "\(store.launchCount) 次")
                 }
                 .padding(6)
                 .background(Color.white.opacity(0.08))
@@ -228,10 +289,10 @@ private struct SensorSettingsPage: View {
                     .font(.footnote.bold())
                     .foregroundColor(.secondary)
 
-                Toggle("刹车手腕震动", isOn: $ble.hapticOnBrake)
+                Toggle("刹车手腕震动", isOn: $store.hapticOnBrake)
                     .font(.footnote)
 
-                Toggle("起步手腕震动", isOn: $ble.hapticOnLaunch)
+                Toggle("起步手腕震动", isOn: $store.hapticOnLaunch)
                     .font(.footnote)
 
                 Button {
@@ -253,18 +314,21 @@ private struct SensorSettingsPage: View {
 
                 HStack(spacing: 6) {
                     Button("清零统计") {
-                        ble.resetStats()
+                        store.resetStats()
                     }
                     .font(.caption2)
 
-                    Button(ble.status == .connected ? "重连" : "扫描") {
-                        ble.startScan()
+                    Button("重连") {
+                        store.reconnect()
                     }
                     .font(.caption2)
                     .tint(.green)
                 }
             }
             .padding(.horizontal, 4)
+        }
+        .onAppear {
+            hostInput = store.wifiHost
         }
     }
 }

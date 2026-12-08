@@ -1,0 +1,338 @@
+import SwiftUI
+
+struct iOSContentView: View {
+    @ObservedObject var store: TaillightTelemetryStore
+    @ObservedObject var keepAwake: ScreenKeepAwakeManager
+    @State private var hostInput: String = ""
+    @FocusState private var isHostFieldFocused: Bool
+
+    private var stateColor: Color {
+        guard store.isConnected else { return .orange }
+        let p = store.packet
+        if p.brakeActiveDisplay { return .red }
+        if p.isLaunching { return .mint }
+        if p.isStopped { return .yellow }
+        return .green
+    }
+
+    private var stateTitle: String {
+        guard store.isConnected else { return store.statusLabel }
+        let p = store.packet
+        if !p.isCalibrated { return "IMU 校准中" }
+        if p.brakeActiveDisplay { return "刹 车 中" }
+        if p.isLaunching { return "起 步 ↑" }
+        if p.isStopped { return "静 止 待 发" }
+        return "正 常 骑 行"
+    }
+
+    private var stateIcon: String {
+        guard store.isConnected else { return "antenna.radiowaves.left.and.right" }
+        let p = store.packet
+        if p.brakeActiveDisplay { return "exclamationmark.octagon.fill" }
+        if p.isLaunching { return "arrow.up.circle.fill" }
+        if p.isStopped { return "pause.circle.fill" }
+        return "bicycle.circle.fill"
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 14) {
+                    // 1. 顶部连接状态栏
+                    statusBarCard
+
+                    // 2. 核心状态大横幅 (刹车全红高亮警示)
+                    Button {
+                        if !store.isConnected {
+                            store.reconnect()
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: stateIcon)
+                                .font(.system(size: 32, weight: .bold))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(stateTitle)
+                                    .font(.system(size: 28, weight: .heavy, design: .rounded))
+                                if !store.isConnected {
+                                    Text("点击立即重连尾灯")
+                                        .font(.caption)
+                                        .opacity(0.85)
+                                }
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 16)
+                        .foregroundColor(store.packet.brakeActiveDisplay ? .white : stateColor)
+                        .background(
+                            RoundedRectangle(cornerRadius: 16)
+                                .fill(
+                                    store.packet.brakeActiveDisplay
+                                        ? Color.red
+                                        : stateColor.opacity(0.18)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    // 3. 净减速度 G 值 + Δv 积分阈值进度条
+                    VStack(spacing: 8) {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(String(format: "%+.2f", store.packet.netDecelG))
+                                .font(.system(size: 46, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundColor(store.packet.brakeActiveDisplay ? .red : .primary)
+                            Text("g")
+                                .font(.title3.weight(.semibold))
+                                .foregroundColor(.secondary)
+
+                            Spacer()
+
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(String(format: "Δv %3.0f%%", store.packet.brakeProgress * 100))
+                                    .font(.headline.monospacedDigit())
+                                Text("包序号 #\(store.packet.packetSeq)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.secondary.opacity(0.2))
+                                Capsule()
+                                    .fill(barColor(progress: store.packet.brakeProgress, braking: store.packet.brakeActiveDisplay))
+                                    .frame(width: max(6, geo.size.width * CGFloat(store.packet.brakeProgress)))
+                            }
+                        }
+                        .frame(height: 10)
+                    }
+                    .padding(14)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(16)
+
+                    // 4. 4栏核心统计
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                        iOSMetricCell(title: "刹车次数", value: "\(store.brakeCount)")
+                        iOSMetricCell(title: "起步次数", value: "\(store.launchCount)")
+                        iOSMetricCell(title: "峰值 G", value: String(format: "%.2f", store.peakBrakeG))
+                        iOSMetricCell(title: "坡度角", value: String(format: "%+.0f°", store.packet.slopeDegrees))
+                    }
+
+                    // 5. 六轴实时传感器卡片
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("六轴实时传感器")
+                            .font(.subheadline.bold())
+                            .foregroundColor(.secondary)
+
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                            iOSSensorCell(label: "前向 Ax", value: String(format: "%+.3f g", store.packet.axG))
+                            iOSSensorCell(label: "侧向 Ay", value: String(format: "%+.3f g", store.packet.ayG))
+                            iOSSensorCell(label: "垂向 Az", value: String(format: "%+.3f g", store.packet.azG))
+                            iOSSensorCell(label: "俯仰陀螺", value: String(format: "%+.1f °/s", store.packet.pitchRateDps))
+                            iOSSensorCell(label: "重力基线", value: String(format: "%+.3f g", store.packet.gBaseG))
+                            iOSSensorCell(label: "路面振动", value: String(format: "%.0f mg", store.packet.vibrationG * 1000))
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(16)
+
+                    // 6. 无线连接通道与地址配置
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("无线连接与诊断")
+                            .font(.subheadline.bold())
+                            .foregroundColor(.secondary)
+
+                        Picker("连接模式", selection: Binding(
+                            get: { store.connectionMode },
+                            set: { store.setMode($0) }
+                        )) {
+                            ForEach(ConnectionMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if store.connectionMode == .wifi {
+                            HStack(spacing: 8) {
+                                TextField("192.168.4.1", text: $hostInput)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.subheadline, design: .monospaced))
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .focused($isHostFieldFocused)
+                                    .onSubmit {
+                                        store.updateWiFiHost(hostInput)
+                                    }
+
+                                Button("应用") {
+                                    isHostFieldFocused = false
+                                    store.updateWiFiHost(hostInput)
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button("默认AP") {
+                                    isHostFieldFocused = false
+                                    hostInput = "192.168.4.1"
+                                    store.resetDefaultWiFiHost()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            Text("提示: 尾灯在 DEBUG=True 且 DEBUG_TRANSPORT=\"wifi\" 时默认开启热点 bike-taillight (192.168.4.1)。")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        } else {
+                            Text("提示: BLE 模式需固件设置 DEBUG=True 且 DEBUG_TRANSPORT=\"ble\"。")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(16)
+
+                    // 7. 震动反馈、屏幕常亮与操作按钮
+                    VStack(spacing: 10) {
+                        Toggle("刹车手机震动", isOn: $store.hapticOnBrake)
+                        Toggle("起步手机震动", isOn: $store.hapticOnLaunch)
+                        Toggle("骑行屏幕常亮保活", isOn: $keepAwake.keepAwakeEnabled)
+
+                        Divider()
+
+                        HStack(spacing: 12) {
+                            Button("清零统计") {
+                                store.resetStats()
+                            }
+                            .buttonStyle(.bordered)
+                            .frame(maxWidth: .infinity)
+
+                            Button("重新连接") {
+                                store.reconnect()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.green)
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(14)
+                    .background(Color(.secondarySystemBackground))
+                    .cornerRadius(16)
+                }
+                .padding()
+            }
+            .background(
+                store.packet.brakeActiveDisplay
+                    ? Color.red.opacity(0.18).ignoresSafeArea()
+                    : Color(.systemBackground).ignoresSafeArea()
+            )
+            .navigationTitle("TailLight 遥测")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                hostInput = store.wifiHost
+                store.startIfNeeded()
+                keepAwake.applyIdleTimer()
+            }
+        }
+    }
+
+    private var statusBarCard: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(store.isConnected ? Color.green : Color.orange)
+                .frame(width: 9, height: 9)
+
+            Text(store.transportBadge)
+                .font(.caption.bold())
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    (store.connectionMode == .wifi ? Color.blue : Color.indigo).opacity(0.2)
+                )
+                .foregroundColor(store.connectionMode == .wifi ? .blue : .indigo)
+                .cornerRadius(6)
+
+            Text(store.isConnected ? "\(store.packetRateHz) Hz · \(store.signalLabel)" : store.statusLabel)
+                .font(.subheadline.monospacedDigit())
+                .foregroundColor(.secondary)
+
+            Spacer()
+
+            if store.packet.isShockGate && store.isConnected {
+                Text("抗振")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.purple.opacity(0.25))
+                    .foregroundColor(.purple)
+                    .cornerRadius(5)
+            }
+
+            if store.packet.isCalibrated && store.isConnected {
+                Text("已校准")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.2))
+                    .foregroundColor(.green)
+                    .cornerRadius(5)
+            }
+
+            Image(systemName: keepAwake.isActive ? "sun.max.fill" : "moon.zzz")
+                .foregroundColor(keepAwake.isActive ? .orange : .gray)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(12)
+    }
+
+    private func barColor(progress: Double, braking: Bool) -> Color {
+        if braking || progress >= 0.95 { return .red }
+        if progress >= 0.55 { return .orange }
+        return .green
+    }
+}
+
+private struct iOSMetricCell: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(spacing: 3) {
+            Text(value)
+                .font(.system(size: 18, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 10)
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(12)
+    }
+}
+
+private struct iOSSensorCell: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundColor(.secondary)
+            Spacer()
+            Text(value)
+                .font(.system(.caption, design: .rounded).weight(.semibold))
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(.tertiarySystemBackground))
+        .cornerRadius(8)
+    }
+}

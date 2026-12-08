@@ -1,7 +1,5 @@
 import Foundation
 import CoreBluetooth
-import SwiftUI
-import WatchKit
 
 enum BLEConnectionStatus: Equatable {
     case bluetoothOff
@@ -23,57 +21,55 @@ enum BLEConnectionStatus: Equatable {
     }
 }
 
-final class TaillightBLEManager: NSObject, ObservableObject {
+final class TaillightBLEManager: NSObject {
     static let serviceUUID = CBUUID(string: "FFF0")
     static let telemetryCharUUID = CBUUID(string: "FFF1")
     static let legacyServiceUUID = CBUUID(string: "181A")
     static let targetName = "bike-taillight"
 
-    @Published private(set) var status: BLEConnectionStatus = .disconnected
-    @Published private(set) var packet: TelemetryPacket = .empty
-    @Published private(set) var rssi: Int = -99
-    @Published private(set) var packetRateHz: Int = 0
-    @Published private(set) var brakeCount: Int = 0
-    @Published private(set) var launchCount: Int = 0
-    @Published private(set) var peakBrakeG: Double = 0.0
-    @Published private(set) var lastPacketDate: Date?
+    private(set) var status: BLEConnectionStatus = .disconnected {
+        didSet {
+            if status != oldValue {
+                onStatusChange?(status)
+            }
+        }
+    }
+    private(set) var rssi: Int = -99 {
+        didSet {
+            if rssi != oldValue {
+                onRSSIChange?(rssi)
+            }
+        }
+    }
 
-    @AppStorage("hapticOnBrake") var hapticOnBrake: Bool = true
-    @AppStorage("hapticOnLaunch") var hapticOnLaunch: Bool = false
+    var onPacket: ((TelemetryPacket) -> Void)?
+    var onStatusChange: ((BLEConnectionStatus) -> Void)?
+    var onRSSIChange: ((Int) -> Void)?
 
-    private var central: CBCentralManager!
+    private var central: CBCentralManager?
     private var peripheral: CBPeripheral?
     private var telemetryChar: CBCharacteristic?
 
-    private var shouldAutoReconnect = true
-    private var lastBrakeSeq: UInt8?
-    private var lastLaunchSeq: UInt8?
-    private var wasBrakingFlag = false
-    private var lastBrakeHapticTime: TimeInterval = 0
-
-    private var packetsInWindow = 0
-    private var rateTimer: Timer?
+    private var shouldAutoReconnect = false
     private var rssiTimer: Timer?
     private var reconnectWorkItem: DispatchWorkItem?
 
-    override init() {
-        super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
-        startTimers()
-    }
-
     deinit {
-        rateTimer?.invalidate()
         rssiTimer?.invalidate()
         reconnectWorkItem?.cancel()
     }
 
-    private func startTimers() {
-        rateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self = self else { return }
-            self.packetRateHz = self.packetsInWindow
-            self.packetsInWindow = 0
+    private func ensureCentral() -> CBCentralManager {
+        if let existing = central {
+            return existing
         }
+        let mgr = CBCentralManager(delegate: self, queue: .main)
+        central = mgr
+        return mgr
+    }
+
+    private func startRSSITimer() {
+        rssiTimer?.invalidate()
         rssiTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self = self, self.status == .connected, let p = self.peripheral else { return }
             p.readRSSI()
@@ -86,43 +82,39 @@ final class TaillightBLEManager: NSObject, ObservableObject {
         }
         reconnectWorkItem?.cancel()
 
-        guard central.state == .poweredOn else {
+        let mgr = ensureCentral()
+        guard mgr.state == .poweredOn else {
             updateStateFromCentral()
             return
         }
 
         if let existing = peripheral, existing.state == .connected || existing.state == .connecting {
-            central.cancelPeripheralConnection(existing)
+            mgr.cancelPeripheralConnection(existing)
         }
 
         status = .scanning
-        // 扫描 0xFFF0 服务 (同时包含旧 0x181A 以防万一)
-        central.scanForPeripherals(
+        mgr.scanForPeripherals(
             withServices: [Self.serviceUUID, Self.legacyServiceUUID],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
     }
 
-    func disconnectManually() {
+    func stop() {
         shouldAutoReconnect = false
         reconnectWorkItem?.cancel()
-        central.stopScan()
+        rssiTimer?.invalidate()
+        rssiTimer = nil
+        central?.stopScan()
         if let p = peripheral {
-            central.cancelPeripheralConnection(p)
+            central?.cancelPeripheralConnection(p)
         }
+        telemetryChar = nil
         status = .disconnected
-        packetRateHz = 0
-    }
-
-    func resetStats() {
-        brakeCount = 0
-        launchCount = 0
-        peakBrakeG = 0.0
-        WKInterfaceDevice.current().play(.click)
     }
 
     private func updateStateFromCentral() {
-        switch central.state {
+        guard let mgr = central else { return }
+        switch mgr.state {
         case .poweredOn:
             if shouldAutoReconnect {
                 startScan(resetAutoReconnect: false)
@@ -136,56 +128,6 @@ final class TaillightBLEManager: NSObject, ObservableObject {
         @unknown default:
             status = .bluetoothOff
         }
-    }
-
-    private func handleIncomingData(_ data: Data) {
-        guard let decoded = TelemetryPacket(data: data) else { return }
-
-        packetsInWindow += 1
-        lastPacketDate = Date()
-
-        if decoded.netDecelG > peakBrakeG {
-            peakBrakeG = decoded.netDecelG
-        }
-
-        // 1. 刹车边沿计数与触觉震动 (优先使用 4-bit 硬件边沿计数器, 绝不漏检短促点刹)
-        var newBrakeTriggered = false
-        if let prevBrake = lastBrakeSeq {
-            let delta = Int((decoded.brakeSeq &- prevBrake) & 0x0F)
-            if delta > 0 {
-                brakeCount += delta
-                newBrakeTriggered = true
-            }
-        }
-        lastBrakeSeq = decoded.brakeSeq
-
-        // 兜底: 若状态标志从非刹车跳变到刹车但边沿序号未变
-        if !wasBrakingFlag && decoded.brakeActiveDisplay && !newBrakeTriggered {
-            newBrakeTriggered = true
-        }
-        wasBrakingFlag = decoded.brakeActiveDisplay
-
-        if newBrakeTriggered && hapticOnBrake {
-            let now = ProcessInfo.processInfo.systemUptime
-            if now - lastBrakeHapticTime >= 0.35 {
-                lastBrakeHapticTime = now
-                WKInterfaceDevice.current().play(.notification)
-            }
-        }
-
-        // 2. 起步边沿计数与可选轻震动
-        if let prevLaunch = lastLaunchSeq {
-            let delta = Int((decoded.launchSeq &- prevLaunch) & 0x0F)
-            if delta > 0 {
-                launchCount += delta
-                if hapticOnLaunch {
-                    WKInterfaceDevice.current().play(.directionUp)
-                }
-            }
-        }
-        lastLaunchSeq = decoded.launchSeq
-
-        packet = decoded
     }
 }
 
@@ -203,7 +145,6 @@ extension TaillightBLEManager: CBCentralManagerDelegate {
     ) {
         let advName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
         let name = advName ?? peripheral.name ?? ""
-        // 已按 Service UUID 过滤; 若广播了名称则优先匹配 bike-taillight
         if !name.isEmpty && name != Self.targetName {
             return
         }
@@ -218,9 +159,7 @@ extension TaillightBLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         status = .connected
-        lastBrakeSeq = nil
-        lastLaunchSeq = nil
-        wasBrakingFlag = false
+        startRSSITimer()
         peripheral.delegate = self
         peripheral.readRSSI()
         peripheral.discoverServices([Self.serviceUUID])
@@ -233,19 +172,20 @@ extension TaillightBLEManager: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         telemetryChar = nil
-        packetRateHz = 0
+        rssiTimer?.invalidate()
+        rssiTimer = nil
         status = .disconnected
         scheduleReconnect()
     }
 
     private func scheduleReconnect() {
-        guard shouldAutoReconnect, central.state == .poweredOn else { return }
+        guard shouldAutoReconnect, central?.state == .poweredOn else { return }
         reconnectWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self, self.shouldAutoReconnect else { return }
             if let p = self.peripheral {
                 self.status = .connecting
-                self.central.connect(p, options: nil)
+                self.central?.connect(p, options: nil)
             } else {
                 self.startScan(resetAutoReconnect: false)
             }
@@ -287,6 +227,8 @@ extension TaillightBLEManager: CBPeripheralDelegate {
         guard error == nil, characteristic.uuid == Self.telemetryCharUUID, let data = characteristic.value else {
             return
         }
-        handleIncomingData(data)
+        if let decoded = TelemetryPacket(data: data) {
+            onPacket?(decoded)
+        }
     }
 }

@@ -22,6 +22,15 @@
     <string>2</string>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>直连智能自行车尾灯 BLE 服务，实时接收传感器与刹车状态并触发手腕震动提醒。</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>通过局域网或尾灯 WiFi 热点直连智能自行车尾灯，实时接收传感器与刹车遥测数据。</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
     <key>WKApplication</key>
     <true/>
     <key>WKBackgroundModes</key>
