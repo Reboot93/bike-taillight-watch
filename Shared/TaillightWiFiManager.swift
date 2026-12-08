@@ -62,6 +62,7 @@ final class TaillightWiFiManager: NSObject {
     private var pollInFlight = false
     private var consecutivePollFailures = 0
     private var consecutiveReconnects = 0
+    private var pollGeneration = 0
 
     private var lastPacketUptime: TimeInterval = 0
     private var streamWatchdogTimer: Timer?
@@ -130,6 +131,7 @@ final class TaillightWiFiManager: NSObject {
         pollTimer = nil
         isPollMode = false
         consecutivePollFailures = 0
+        pollGeneration &+= 1
         streamTask?.cancel()
         streamTask = nil
         pollTask?.cancel()
@@ -202,10 +204,10 @@ final class TaillightWiFiManager: NSObject {
         req.cachePolicy = .reloadIgnoringLocalCacheData
         req.timeoutInterval = 2.5
 
-        var task: URLSessionDataTask?
-        task = session.dataTask(with: req) { [weak self] data, response, error in
-            guard let self = self else { return }
-            guard let task = task, task === self.pollTask else { return }
+        pollGeneration &+= 1
+        let gen = pollGeneration
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self, self.pollGeneration == gen else { return }
             self.pollInFlight = false
             guard self.shouldRun, self.isPollMode else { return }
 
