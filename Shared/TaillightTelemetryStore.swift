@@ -34,6 +34,7 @@ final class TaillightTelemetryStore: ObservableObject {
     @Published private(set) var isWatchPaired: Bool = false
     @Published private(set) var isWatchAppInstalled: Bool = false
     @Published private(set) var isWatchReachable: Bool = false
+    @Published private(set) var isWatchRecentlyPolling: Bool = false
     @Published private(set) var relayPhoneRxHz: Int = 0
     @Published private(set) var relayAgeMs: Int = 0
 
@@ -67,6 +68,12 @@ final class TaillightTelemetryStore: ObservableObject {
             guard let self = self else { return }
             self.packetRateHz = self.packetsInWindow
             self.packetsInWindow = 0
+            #if os(iOS)
+            let polling = self.relayManager.isWatchRecentlyActive
+            if self.isWatchRecentlyPolling != polling {
+                self.isWatchRecentlyPolling = polling
+            }
+            #endif
         }
     }
 
@@ -131,6 +138,18 @@ final class TaillightTelemetryStore: ObservableObject {
         PlatformFeedback.playClick()
     }
 
+    #if os(watchOS)
+    func setWatchDimmed(_ dimmed: Bool) {
+        relayManager.setDimmed(dimmed)
+    }
+
+    func handleWatchDidBecomeActive() {
+        if connectionMode == .wifi {
+            relayManager.kickImmediatePoll()
+        }
+    }
+    #endif
+
     private func bindManagers() {
         #if os(iOS)
         udpServer.onPacket = { [weak self] pkt, payload20, sourceIP in
@@ -164,6 +183,7 @@ final class TaillightTelemetryStore: ObservableObject {
             self.isWatchPaired = self.relayManager.isWatchPaired
             self.isWatchAppInstalled = self.relayManager.isWatchAppInstalled
             self.isWatchReachable = self.relayManager.isWatchReachable
+            self.isWatchRecentlyPolling = self.relayManager.isWatchRecentlyActive
         }
         #else
         relayManager.onPacket = { [weak self] pkt in

@@ -5,6 +5,7 @@ struct ContentView: View {
     @ObservedObject var store: TaillightTelemetryStore
     @StateObject private var runtime = RuntimeSessionManager()
     @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         TabView {
@@ -14,7 +15,17 @@ struct ContentView: View {
         .tabViewStyle(.page)
         .onAppear {
             store.startIfNeeded()
+            store.setWatchDimmed(isLuminanceReduced)
             runtime.startSession()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                runtime.ensureRunningIfWanted()
+                store.handleWatchDidBecomeActive()
+            }
+        }
+        .onChange(of: isLuminanceReduced) { _, dimmed in
+            store.setWatchDimmed(dimmed)
         }
     }
 }
@@ -131,9 +142,16 @@ private struct DashboardPage: View {
                 .background(
                     RoundedRectangle(cornerRadius: 12)
                         .fill(
-                            store.packet.brakeActiveDisplay && !isDimmed
-                                ? Color.red
+                            store.packet.brakeActiveDisplay
+                                ? (isDimmed ? Color.red.opacity(0.25) : Color.red)
                                 : stateColor.opacity(isDimmed ? 0.12 : 0.22)
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(
+                            isDimmed && store.packet.brakeActiveDisplay ? Color.red : Color.clear,
+                            lineWidth: 2
                         )
                 )
             }
@@ -309,6 +327,10 @@ private struct SensorSettingsPage: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .tint(runtime.isActive ? .cyan : .gray)
+
+                Text("手表设置→通用→返回时钟→TailLight 设为 1 小时")
+                    .font(.system(size: 9))
+                    .foregroundColor(.secondary)
 
                 HStack(spacing: 6) {
                     Button("清零统计") {

@@ -10,11 +10,14 @@ struct iOSContentView: View {
         if !store.isWatchSupported { return "不支持" }
         if !store.isWatchPaired { return "未配对" }
         if !store.isWatchAppInstalled { return "未安装手表端" }
-        return store.isWatchReachable ? "Watch 已连通" : "Watch 未打开"
+        if store.isWatchReachable { return "Watch 已连通" }
+        if store.isWatchRecentlyPolling { return "Watch 息屏同步中" }
+        return "Watch 未打开"
     }
 
     private var watchStatusColor: Color {
         if store.isWatchReachable { return .green }
+        if store.isWatchRecentlyPolling { return .teal }
         if store.isWatchPaired && store.isWatchAppInstalled { return .orange }
         return .secondary
     }

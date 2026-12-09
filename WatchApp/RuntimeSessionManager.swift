@@ -7,8 +7,10 @@ final class RuntimeSessionManager: NSObject, ObservableObject, WKExtendedRuntime
     @Published private(set) var statusNote: String = "未开启"
 
     private var session: WKExtendedRuntimeSession?
+    private var userWantsActive: Bool = true
 
     func startSession() {
+        userWantsActive = true
         if let current = session, current.state == .running || current.state == .scheduled {
             return
         }
@@ -22,7 +24,13 @@ final class RuntimeSessionManager: NSObject, ObservableObject, WKExtendedRuntime
         newSession.start()
     }
 
+    func ensureRunningIfWanted() {
+        guard userWantsActive, !isActive else { return }
+        startSession()
+    }
+
     func stopSession() {
+        userWantsActive = false
         session?.invalidate()
         session = nil
         isActive = false
@@ -64,11 +72,32 @@ final class RuntimeSessionManager: NSObject, ObservableObject, WKExtendedRuntime
         DispatchQueue.main.async {
             self.isActive = false
             self.session = nil
+            let reasonText = self.invalidationReasonDescription(reason)
+            self.expiringSoon = (reason == .expired)
             if let error = error {
-                self.statusNote = "保活结束: \(error.localizedDescription)"
+                self.statusNote = "\(reasonText): \(error.localizedDescription)"
             } else {
-                self.statusNote = "保活已结束"
+                self.statusNote = reasonText
             }
+        }
+    }
+
+    private func invalidationReasonDescription(_ reason: WKExtendedRuntimeSessionInvalidationReason) -> String {
+        switch reason {
+        case .none:
+            return "保活已结束"
+        case .sessionInProgress:
+            return "已有保活会话运行中"
+        case .expired:
+            return "已满1小时，点此续期"
+        case .resignedFrontmost:
+            return "退居非前台被系统停止"
+        case .suppressedBySystem:
+            return "被系统策略挂起"
+        case .error:
+            return "保活会话异常"
+        @unknown default:
+            return "保活结束(\(reason.rawValue))"
         }
     }
 }
