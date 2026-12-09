@@ -17,7 +17,8 @@ enum ConnectionMode: String, CaseIterable, Identifiable {
 
 final class TaillightTelemetryStore: ObservableObject {
     @AppStorage("connectionMode") var connectionModeRaw: String = ConnectionMode.wifi.rawValue
-    @AppStorage("wifiHost") var wifiHost: String = "192.168.4.1"
+    @AppStorage("wifiListenPort") var wifiListenPort: Int = 45678
+    @AppStorage("watchPollIntervalMs") var watchPollIntervalMs: Int = WatchRelayProtocol.defaultPollIntervalMs
     @AppStorage("hapticOnBrake") var hapticOnBrake: Bool = true
     @AppStorage("hapticOnLaunch") var hapticOnLaunch: Bool = false
 
@@ -28,6 +29,14 @@ final class TaillightTelemetryStore: ObservableObject {
     @Published private(set) var transportBadge: String = "WiFi"
     @Published private(set) var lastError: String? = nil
 
+    @Published private(set) var tailLightSourceIP: String? = nil
+    @Published private(set) var isWatchSupported: Bool = false
+    @Published private(set) var isWatchPaired: Bool = false
+    @Published private(set) var isWatchAppInstalled: Bool = false
+    @Published private(set) var isWatchReachable: Bool = false
+    @Published private(set) var relayPhoneRxHz: Int = 0
+    @Published private(set) var relayAgeMs: Int = 0
+
     @Published private(set) var packet: TelemetryPacket = .empty
     @Published private(set) var packetRateHz: Int = 0
     @Published private(set) var brakeCount: Int = 0
@@ -35,7 +44,10 @@ final class TaillightTelemetryStore: ObservableObject {
     @Published private(set) var peakBrakeG: Double = 0.0
     @Published private(set) var lastPacketDate: Date?
 
-    private let wifiManager = TaillightWiFiManager()
+    #if os(iOS)
+    private let udpServer = TaillightUDPServer()
+    #endif
+    private let relayManager = WatchPhoneRelayManager()
     private let bleManager = TaillightBLEManager()
 
     private var packetsInWindow = 0
@@ -43,11 +55,13 @@ final class TaillightTelemetryStore: ObservableObject {
     private var lastBrakeSeq: UInt8?
     private var lastLaunchSeq: UInt8?
     private var wasBrakingFlag = false
+    private var wasLaunchingFlag = false
     private var lastBrakeHapticTime: TimeInterval = 0
     private var hasStarted = false
 
     init() {
         connectionMode = ConnectionMode(rawValue: connectionModeRaw) ?? .wifi
+        watchPollIntervalMs = WatchRelayProtocol.clampPollIntervalMs(watchPollIntervalMs)
         bindManagers()
         rateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
@@ -58,13 +72,20 @@ final class TaillightTelemetryStore: ObservableObject {
 
     deinit {
         rateTimer?.invalidate()
-        wifiManager.disconnect()
+        #if os(iOS)
+        udpServer.stop()
+        #else
+        relayManager.stop()
+        #endif
         bleManager.stop()
     }
 
     func startIfNeeded() {
         guard !hasStarted else { return }
         hasStarted = true
+        #if os(iOS)
+        relayManager.start(desiredPollIntervalMs: watchPollIntervalMs)
+        #endif
         applyMode(connectionMode, forceReconnect: true)
     }
 
@@ -80,16 +101,26 @@ final class TaillightTelemetryStore: ObservableObject {
         PlatformFeedback.playClick()
     }
 
-    func updateWiFiHost(_ newHost: String) {
-        let cleaned = newHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        wifiHost = cleaned.isEmpty ? "192.168.4.1" : cleaned
+    func updateWiFiListenPort(_ port: Int) {
+        let clamped = max(1024, min(65535, port))
+        wifiListenPort = clamped
+        #if os(iOS)
         if connectionMode == .wifi {
-            applyMode(.wifi, forceReconnect: true)
+            udpServer.start(port: clamped)
+            syncConnectionStatus()
         }
+        #endif
+        PlatformFeedback.playClick()
     }
 
-    func resetDefaultWiFiHost() {
-        updateWiFiHost("192.168.4.1")
+    func updateWatchPollInterval(_ ms: Int) {
+        let clamped = WatchRelayProtocol.clampPollIntervalMs(ms)
+        watchPollIntervalMs = clamped
+        #if os(iOS)
+        relayManager.syncPollIntervalMs(clamped)
+        #else
+        relayManager.updatePollIntervalMs(clamped)
+        #endif
         PlatformFeedback.playClick()
     }
 
@@ -101,20 +132,62 @@ final class TaillightTelemetryStore: ObservableObject {
     }
 
     private func bindManagers() {
-        wifiManager.onPacket = { [weak self] pkt in
+        #if os(iOS)
+        udpServer.onPacket = { [weak self] pkt, payload20, sourceIP in
             guard let self = self, self.connectionMode == .wifi else { return }
-            self.handleIncomingPacket(pkt)
+            self.tailLightSourceIP = sourceIP
+            self.handleIncomingPacket(pkt, rawPayload20: payload20, fromUDPServer: true)
         }
-        wifiManager.onStatusChange = { [weak self] _ in
-            self?.syncConnectionStatus()
+        udpServer.onStatusChange = { [weak self] st in
+            guard let self = self else { return }
+            let listening = (st == .waitingForTaillight || st == .receiving)
+            self.relayManager.updateServerState(isListening: listening, rxHz: self.udpServer.rxHz)
+            self.syncConnectionStatus()
         }
-        wifiManager.onLatencyChange = { [weak self] _ in
-            self?.syncConnectionStatus()
+        udpServer.onRxHzChange = { [weak self] hz in
+            guard let self = self else { return }
+            let listening = (self.udpServer.status == .waitingForTaillight || self.udpServer.status == .receiving)
+            self.relayManager.updateServerState(isListening: listening, rxHz: hz)
+            self.syncConnectionStatus()
         }
-        wifiManager.onErrorChange = { [weak self] err in
+        udpServer.onSourceIPChange = { [weak self] ip in
+            self?.tailLightSourceIP = ip
+        }
+        udpServer.onErrorChange = { [weak self] err in
             guard let self = self, self.connectionMode == .wifi else { return }
             self.lastError = err
         }
+
+        relayManager.onWatchStateChange = { [weak self] in
+            guard let self = self else { return }
+            self.isWatchSupported = self.relayManager.isSupported
+            self.isWatchPaired = self.relayManager.isWatchPaired
+            self.isWatchAppInstalled = self.relayManager.isWatchAppInstalled
+            self.isWatchReachable = self.relayManager.isWatchReachable
+        }
+        #else
+        relayManager.onPacket = { [weak self] pkt in
+            guard let self = self, self.connectionMode == .wifi else { return }
+            self.handleIncomingPacket(pkt)
+        }
+        relayManager.onStatusChange = { [weak self] _ in
+            self?.syncConnectionStatus()
+        }
+        relayManager.onMetadataChange = { [weak self] in
+            guard let self = self else { return }
+            self.relayPhoneRxHz = self.relayManager.phoneRxHz
+            self.relayAgeMs = self.relayManager.ageMs
+            self.syncConnectionStatus()
+        }
+        relayManager.onErrorChange = { [weak self] err in
+            guard let self = self, self.connectionMode == .wifi else { return }
+            self.lastError = err
+        }
+        relayManager.onPollIntervalSynced = { [weak self] ms in
+            guard let self = self else { return }
+            self.watchPollIntervalMs = ms
+        }
+        #endif
 
         bleManager.onPacket = { [weak self] pkt in
             guard let self = self, self.connectionMode == .ble else { return }
@@ -137,11 +210,23 @@ final class TaillightTelemetryStore: ObservableObject {
         switch mode {
         case .wifi:
             bleManager.stop()
-            if forceReconnect {
-                wifiManager.connect(host: wifiHost)
+            #if os(iOS)
+            if forceReconnect || udpServer.status == .stopped {
+                udpServer.start(port: wifiListenPort)
             }
+            #else
+            if forceReconnect {
+                relayManager.start(pollIntervalMs: watchPollIntervalMs)
+            }
+            #endif
         case .ble:
-            wifiManager.disconnect()
+            #if os(iOS)
+            udpServer.stop()
+            relayManager.updateServerState(isListening: false, rxHz: 0)
+            tailLightSourceIP = nil
+            #else
+            relayManager.stop()
+            #endif
             if forceReconnect {
                 bleManager.startScan(resetAutoReconnect: true)
             }
@@ -153,19 +238,31 @@ final class TaillightTelemetryStore: ObservableObject {
         lastBrakeSeq = nil
         lastLaunchSeq = nil
         wasBrakingFlag = false
+        wasLaunchingFlag = false
     }
 
     private func syncConnectionStatus() {
         switch connectionMode {
         case .wifi:
-            let st = wifiManager.status
+            #if os(iOS)
+            let st = udpServer.status
             isConnected = st.isConnected
             statusLabel = st.label
-            transportBadge = (st == .polling) ? "WiFi·Poll" : "WiFi"
-            signalLabel = st.isConnected ? "\(wifiManager.latencyMs)ms" : "--"
+            transportBadge = "UDP"
+            signalLabel = st.isConnected ? ":\(wifiListenPort)" : "--"
             if !isConnected {
                 packetRateHz = 0
             }
+            #else
+            let st = relayManager.status
+            isConnected = st.isConnected
+            statusLabel = st.label
+            transportBadge = "中继"
+            signalLabel = st.isConnected ? "\(relayManager.ageMs)ms" : "--"
+            if !isConnected {
+                packetRateHz = 0
+            }
+            #endif
         case .ble:
             let st = bleManager.status
             isConnected = (st == .connected)
@@ -178,7 +275,11 @@ final class TaillightTelemetryStore: ObservableObject {
         }
     }
 
-    private func handleIncomingPacket(_ decoded: TelemetryPacket) {
+    private func handleIncomingPacket(
+        _ decoded: TelemetryPacket,
+        rawPayload20: Data? = nil,
+        fromUDPServer: Bool = false
+    ) {
         packetsInWindow += 1
         lastPacketDate = Date()
 
@@ -197,7 +298,9 @@ final class TaillightTelemetryStore: ObservableObject {
         }
         lastBrakeSeq = decoded.brakeSeq
 
-        if !wasBrakingFlag && decoded.brakeActiveDisplay && !newBrakeTriggered {
+        let brakeEntered = !wasBrakingFlag && decoded.brakeActiveDisplay
+        let brakeReleased = wasBrakingFlag && !decoded.brakeActiveDisplay
+        if brakeEntered && !newBrakeTriggered {
             newBrakeTriggered = true
         }
         wasBrakingFlag = decoded.brakeActiveDisplay
@@ -211,16 +314,35 @@ final class TaillightTelemetryStore: ObservableObject {
         }
 
         // 2. 起步边沿计数与可选震动
+        var newLaunchTriggered = false
         if let prevLaunch = lastLaunchSeq {
             let delta = Int((decoded.launchSeq &- prevLaunch) & 0x0F)
             if delta > 0 {
                 launchCount += delta
+                newLaunchTriggered = true
                 if hapticOnLaunch {
                     PlatformFeedback.playLaunch()
                 }
             }
         }
         lastLaunchSeq = decoded.launchSeq
+
+        let launchEntered = !wasLaunchingFlag && decoded.isLaunching
+        wasLaunchingFlag = decoded.isLaunching
+
+        #if os(iOS)
+        if fromUDPServer, let payload20 = rawPayload20 {
+            let isUrgent = newBrakeTriggered || brakeReleased || newLaunchTriggered || launchEntered
+            let listening = (udpServer.status == .waitingForTaillight || udpServer.status == .receiving)
+            relayManager.updateTelemetry(
+                payload20: payload20,
+                packet: decoded,
+                isListening: listening,
+                rxHz: udpServer.rxHz,
+                isUrgentEvent: isUrgent
+            )
+        }
+        #endif
 
         packet = decoded
     }

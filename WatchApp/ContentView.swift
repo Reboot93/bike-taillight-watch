@@ -222,7 +222,6 @@ private struct MetricCell: View {
 private struct SensorSettingsPage: View {
     @ObservedObject var store: TaillightTelemetryStore
     @ObservedObject var runtime: RuntimeSessionManager
-    @State private var hostInput: String = ""
 
     var body: some View {
         ScrollView {
@@ -252,25 +251,15 @@ private struct SensorSettingsPage: View {
 
                 if store.connectionMode == .wifi {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("尾灯地址 (默认 AP 192.168.4.1)")
-                            .font(.system(size: 10))
+                        Text("手机中继状态 (热点模式)")
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.secondary)
-                        TextField("192.168.4.1", text: $hostInput)
-                            .font(.system(size: 12, design: .monospaced))
-                            .onSubmit {
-                                store.updateWiFiHost(hostInput)
-                            }
-                        HStack(spacing: 6) {
-                            Button("应用IP") {
-                                store.updateWiFiHost(hostInput)
-                            }
-                            .font(.caption2)
-                            Button("默认AP") {
-                                hostInput = "192.168.4.1"
-                                store.resetDefaultWiFiHost()
-                            }
-                            .font(.caption2)
-                        }
+                        SensorRow(label: "拉取间隔", value: "\(store.watchPollIntervalMs) ms")
+                        SensorRow(label: "手机收包", value: "\(store.relayPhoneRxHz) Hz")
+                        SensorRow(label: "数据延迟", value: store.isConnected ? "\(store.relayAgeMs) ms" : "--")
+                        Text("在手机端可调整间隔 · 事件即时推送")
+                            .font(.system(size: 9))
+                            .foregroundColor(.secondary)
                     }
                     .padding(6)
                     .background(Color.white.opacity(0.08))
@@ -335,9 +324,6 @@ private struct SensorSettingsPage: View {
                 }
             }
             .padding(.horizontal, 4)
-        }
-        .onAppear {
-            hostInput = store.wifiHost
         }
     }
 }

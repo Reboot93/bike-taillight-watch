@@ -3,8 +3,21 @@ import SwiftUI
 struct iOSContentView: View {
     @ObservedObject var store: TaillightTelemetryStore
     @ObservedObject var keepAwake: ScreenKeepAwakeManager
-    @State private var hostInput: String = ""
-    @FocusState private var isHostFieldFocused: Bool
+    @State private var portInput: String = "45678"
+    @FocusState private var isPortFieldFocused: Bool
+
+    private var watchStatusText: String {
+        if !store.isWatchSupported { return "不支持" }
+        if !store.isWatchPaired { return "未配对" }
+        if !store.isWatchAppInstalled { return "未安装手表端" }
+        return store.isWatchReachable ? "Watch 已连通" : "Watch 未打开"
+    }
+
+    private var watchStatusColor: Color {
+        if store.isWatchReachable { return .green }
+        if store.isWatchPaired && store.isWatchAppInstalled { return .orange }
+        return .secondary
+    }
 
     private var stateColor: Color {
         guard store.isConnected else { return .orange }
@@ -140,9 +153,9 @@ struct iOSContentView: View {
                     .background(Color(.secondarySystemBackground))
                     .cornerRadius(16)
 
-                    // 6. 无线连接通道与地址配置
+                    // 6. 无线连接通道与热点中继控制台
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("无线连接与诊断")
+                        Text("热点中继控制台")
                             .font(.subheadline.bold())
                             .foregroundColor(.secondary)
 
@@ -157,33 +170,92 @@ struct iOSContentView: View {
                         .pickerStyle(.segmented)
 
                         if store.connectionMode == .wifi {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Watch 拉取间隔")
+                                        .font(.caption.weight(.medium))
+                                    Spacer()
+                                    Text("默认 500ms · 事件即时推送")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+
+                                Picker("Watch 拉取间隔", selection: Binding(
+                                    get: { store.watchPollIntervalMs },
+                                    set: { store.updateWatchPollInterval($0) }
+                                )) {
+                                    Text("200 ms").tag(200)
+                                    Text("500 ms").tag(500)
+                                    Text("1000 ms").tag(1000)
+                                }
+                                .pickerStyle(.segmented)
+                            }
+
                             HStack(spacing: 8) {
-                                TextField("192.168.4.1", text: $hostInput)
+                                Text("UDP 端口")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+
+                                TextField("45678", text: $portInput)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(.subheadline, design: .monospaced))
-                                    .autocorrectionDisabled()
-                                    .textInputAutocapitalization(.never)
-                                    .focused($isHostFieldFocused)
+                                    .keyboardType(.numberPad)
+                                    .focused($isPortFieldFocused)
                                     .onSubmit {
-                                        store.updateWiFiHost(hostInput)
+                                        applyPortInput()
                                     }
 
                                 Button("应用") {
-                                    isHostFieldFocused = false
-                                    store.updateWiFiHost(hostInput)
+                                    isPortFieldFocused = false
+                                    applyPortInput()
                                 }
                                 .buttonStyle(.borderedProminent)
 
-                                Button("默认AP") {
-                                    isHostFieldFocused = false
-                                    hostInput = "192.168.4.1"
-                                    store.resetDefaultWiFiHost()
+                                Button("默认") {
+                                    isPortFieldFocused = false
+                                    portInput = "45678"
+                                    store.updateWiFiListenPort(45678)
                                 }
                                 .buttonStyle(.bordered)
                             }
-                            Text("提示: 尾灯在 DEBUG=True 且 DEBUG_TRANSPORT=\"wifi\" 时默认开启热点 bike-taillight (192.168.4.1)。")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
+
+                            VStack(spacing: 6) {
+                                HStack {
+                                    Text("尾灯源 IP")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text(store.tailLightSourceIP ?? "等待推送...")
+                                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                }
+                                HStack {
+                                    Text("Watch 中继")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text(watchStatusText)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(watchStatusColor)
+                                }
+                            }
+                            .padding(10)
+                            .background(Color(.tertiarySystemBackground))
+                            .cornerRadius(10)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("热点自检清单")
+                                    .font(.caption2.bold())
+                                    .foregroundColor(.secondary)
+                                Text("1. 开启个人热点：名称 Xperia1 mark5，密码 Reboot93")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Text("2. iPhone 个人热点需打开「最大兼容性 (2.4GHz)」")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                Text("3. 骑行时建议开启上方「屏幕常亮保活」，锁屏后可切 BLE")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
                         } else {
                             Text("提示: BLE 模式需固件设置 DEBUG=True 且 DEBUG_TRANSPORT=\"ble\"。")
                                 .font(.caption2)
@@ -231,7 +303,7 @@ struct iOSContentView: View {
             .navigationTitle("TailLight 遥测")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                hostInput = store.wifiHost
+                portInput = "\(store.wifiListenPort)"
                 store.startIfNeeded()
                 keepAwake.applyIdleTimer()
             }
@@ -287,6 +359,16 @@ struct iOSContentView: View {
         .padding(.vertical, 10)
         .background(Color(.secondarySystemBackground))
         .cornerRadius(12)
+    }
+
+    private func applyPortInput() {
+        if let port = Int(portInput.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            let clamped = max(1024, min(65535, port))
+            portInput = "\(clamped)"
+            store.updateWiFiListenPort(clamped)
+        } else {
+            portInput = "\(store.wifiListenPort)"
+        }
     }
 
     private func barColor(progress: Double, braking: Bool) -> Color {

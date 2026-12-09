@@ -19,13 +19,13 @@
     <key>CFBundleShortVersionString</key>
     <string>1.1</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>连接智能自行车尾灯 BLE 调试服务，实时同步传感器遥测与刹车状态提醒。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>通过局域网或尾灯 WiFi 热点直连智能自行车尾灯，实时接收传感器与刹车遥测数据。</string>
+    <string>通过个人热点或局域网 UDP 接收智能自行车尾灯遥测数据，并实时同步至 Apple Watch。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
