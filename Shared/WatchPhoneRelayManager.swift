@@ -230,6 +230,22 @@ final class WatchPhoneRelayManager: NSObject {
         sendPullRequest()
     }
 
+    func activateSyncOnly() {
+        shouldRun = false
+        pollTimer?.cancel()
+        pollTimer = nil
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        session.delegate = self
+        if !hasActivated || session.activationState != .activated {
+            session.activate()
+            hasActivated = true
+        }
+        if let synced = session.receivedApplicationContext["watchPollIntervalMs"] as? Int {
+            applySyncedPollInterval(synced)
+        }
+    }
+
     func stop() {
         shouldRun = false
         pollTimer?.cancel()

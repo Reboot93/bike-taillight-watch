@@ -7,16 +7,20 @@ struct iOSContentView: View {
     @FocusState private var isPortFieldFocused: Bool
 
     private var watchStatusText: String {
-        if !store.isWatchSupported { return "不支持" }
+        if store.isWatchBLERelayConnected {
+            return store.isWatchReachable ? "Watch BLE 已连通" : "Watch BLE 息屏同步中"
+        }
+        if !store.isWatchSupported { return store.bleRelayStatusNote }
         if !store.isWatchPaired { return "未配对" }
         if !store.isWatchAppInstalled { return "未安装手表端" }
-        if store.isWatchReachable { return "Watch 已连通" }
+        if store.isWatchReachable { return "Watch 在线(待BLE订阅)" }
         if store.isWatchRecentlyPolling { return "Watch 息屏同步中" }
-        return "Watch 未打开"
+        return store.bleRelayStatusNote
     }
 
     private var watchStatusColor: Color {
-        if store.isWatchReachable { return .green }
+        if store.isWatchBLERelayConnected { return store.isWatchReachable ? .green : .teal }
+        if store.isWatchReachable { return .orange }
         if store.isWatchRecentlyPolling { return .teal }
         if store.isWatchPaired && store.isWatchAppInstalled { return .orange }
         return .secondary
@@ -239,6 +243,15 @@ struct iOSContentView: View {
                                     Text(watchStatusText)
                                         .font(.caption.weight(.semibold))
                                         .foregroundColor(watchStatusColor)
+                                }
+                                HStack {
+                                    Text("BLE 从机广播")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text(store.bleRelayStatusNote)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundColor(.secondary)
                                 }
                             }
                             .padding(10)

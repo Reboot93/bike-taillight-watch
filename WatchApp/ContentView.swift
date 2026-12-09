@@ -269,13 +269,13 @@ private struct SensorSettingsPage: View {
 
                 if store.connectionMode == .wifi {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("手机中继状态 (热点模式)")
+                        Text("手机 BLE 中继状态 (热点模式)")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.secondary)
-                        SensorRow(label: "拉取间隔", value: "\(store.watchPollIntervalMs) ms")
+                        SensorRow(label: "推送间隔", value: "\(store.watchPollIntervalMs) ms")
                         SensorRow(label: "手机收包", value: "\(store.relayPhoneRxHz) Hz")
                         SensorRow(label: "数据延迟", value: store.isConnected ? "\(store.relayAgeMs) ms" : "--")
-                        Text("在手机端可调整间隔 · 事件即时推送")
+                        Text("BLE Notify 直推手表 · 息屏持续提醒")
                             .font(.system(size: 9))
                             .foregroundColor(.secondary)
                     }
