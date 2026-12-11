@@ -19,8 +19,12 @@
     <key>CFBundleShortVersionString</key>
     <string>1.1</string>
     <key>CFBundleVersion</key>
-    <string>5</string>
+    <string>6</string>
     <key>LSRequiresIPhoneOS</key>
+    <true/>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>连接智能自行车尾灯 BLE 调试服务，实时同步传感器遥测与刹车状态提醒。</string>

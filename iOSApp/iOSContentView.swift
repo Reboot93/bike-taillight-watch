@@ -141,6 +141,9 @@ struct iOSContentView: View {
                         iOSMetricCell(title: "坡度角", value: String(format: "%+.0f°", store.packet.slopeDegrees))
                     }
 
+                    // 4.5 遥测日志录制与导出控制台
+                    TelemetryLoggerCard(recorder: store.logRecorder)
+
                     // 5. 六轴实时传感器卡片
                     VStack(alignment: .leading, spacing: 10) {
                         Text("六轴实时传感器")
@@ -433,5 +436,208 @@ private struct iOSSensorCell: View {
         .padding(.vertical, 8)
         .background(Color(.tertiarySystemBackground))
         .cornerRadius(8)
+    }
+}
+
+private struct TelemetryLoggerCard: View {
+    @ObservedObject var recorder: TelemetryLogRecorder
+    @State private var fileToDelete: SavedLogFile? = nil
+
+    private var formattedElapsed: String {
+        let mins = recorder.elapsedSeconds / 60
+        let secs = recorder.elapsedSeconds % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("遥测日志录制")
+                    .font(.subheadline.bold())
+                    .foregroundColor(.secondary)
+
+                Spacer()
+
+                if recorder.isRecording {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 8, height: 8)
+                        Text("RECORDING")
+                            .font(.caption2.bold())
+                            .foregroundColor(.red)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.red.opacity(0.15))
+                    .cornerRadius(6)
+                } else if !recorder.savedFiles.isEmpty {
+                    Text("\(recorder.savedFiles.count) 份日志")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            if recorder.isRecording {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(formattedElapsed)
+                            .font(.system(.title3, design: .monospaced).bold())
+                            .foregroundColor(.red)
+                        Text("·")
+                            .foregroundColor(.secondary)
+                        Text("\(recorder.recordedPacketCount) 帧")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                        Spacer()
+                        Text("打点 \(recorder.recordedMarkerCount)")
+                            .font(.caption.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.orange.opacity(0.2))
+                            .foregroundColor(.orange)
+                            .cornerRadius(6)
+                    }
+
+                    Text(recorder.currentFileName)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(10)
+                .background(Color(.tertiarySystemBackground))
+                .cornerRadius(10)
+
+                Button {
+                    PlatformFeedback.playClick()
+                    recorder.stopRecording()
+                } label: {
+                    Label("停止并保存", systemImage: "stop.circle.fill")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+
+                HStack(spacing: 8) {
+                    markerButton(title: "标记异常", note: "MANUAL_MARK", color: .orange)
+                    markerButton(title: "温和刹车未亮", note: "GENTLE_BRAKE_MISS", color: .blue)
+                    markerButton(title: "过坑假刹", note: "POTHOLE_STUCK", color: .purple)
+                }
+            } else {
+                Button {
+                    PlatformFeedback.playClick()
+                    recorder.startRecording()
+                } label: {
+                    Label("开始录制日志", systemImage: "record.circle")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.blue)
+            }
+
+            if let err = recorder.lastError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundColor(.red)
+            }
+
+            if !recorder.savedFiles.isEmpty {
+                Divider()
+
+                HStack {
+                    Text("已保存日志")
+                        .font(.caption.bold())
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button {
+                        recorder.refreshSavedFiles()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.secondary)
+                }
+
+                VStack(spacing: 6) {
+                    ForEach(recorder.savedFiles) { file in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(file.name)
+                                    .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(file.formattedSize) · \(file.formattedDate)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+
+                            Spacer()
+
+                            ShareLink(item: file.url) {
+                                Image(systemName: "square.and.arrow.up")
+                                    .font(.subheadline)
+                                    .padding(6)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button(role: .destructive) {
+                                fileToDelete = file
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.subheadline)
+                                    .padding(6)
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(recorder.isRecording && recorder.currentFileURL == file.url)
+                        }
+                        .padding(8)
+                        .background(Color(.tertiarySystemBackground))
+                        .cornerRadius(8)
+                    }
+                }
+            }
+
+            Text("日志已保存至「文件」App → 我的 iPhone → TailLight，可直接隔空投送或导出分析")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+        }
+        .padding(14)
+        .background(Color(.secondarySystemBackground))
+        .cornerRadius(16)
+        .alert("确认删除日志", isPresented: Binding(
+            get: { fileToDelete != nil },
+            set: { if !$0 { fileToDelete = nil } }
+        )) {
+            Button("取消", role: .cancel) {
+                fileToDelete = nil
+            }
+            Button("删除", role: .destructive) {
+                if let target = fileToDelete {
+                    recorder.deleteFile(target)
+                }
+                fileToDelete = nil
+            }
+        } message: {
+            Text(fileToDelete?.name ?? "")
+        }
+    }
+
+    private func markerButton(title: String, note: String, color: Color) -> some View {
+        Button {
+            PlatformFeedback.playClick()
+            recorder.addMarker(note: note)
+        } label: {
+            Text(title)
+                .font(.caption2.bold())
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+        }
+        .buttonStyle(.bordered)
+        .tint(color)
     }
 }

@@ -48,6 +48,7 @@ final class TaillightTelemetryStore: ObservableObject {
     @Published private(set) var lastPacketDate: Date?
 
     #if os(iOS)
+    let logRecorder = TelemetryLogRecorder()
     private let udpServer = TaillightUDPServer()
     private let bleRelayServer = PhoneBLERelayServer()
     #else
@@ -393,6 +394,13 @@ final class TaillightTelemetryStore: ObservableObject {
                 isListening: listening,
                 rxHz: udpServer.rxHz,
                 isUrgentEvent: isUrgent
+            )
+        }
+        if logRecorder.isRecording {
+            logRecorder.append(
+                packet: decoded,
+                transport: transportBadge,
+                rxHz: packetRateHz
             )
         }
         #endif
